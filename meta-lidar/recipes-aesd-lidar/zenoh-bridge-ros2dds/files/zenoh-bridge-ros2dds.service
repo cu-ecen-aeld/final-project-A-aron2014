@@ -1,0 +1,21 @@
+[Unit]
+Description=Zenoh bridge for ROS 2 / DDS (zenoh-bridge-ros2dds)
+# Router mode (the default since 0.11) discovers DDS participants over
+# eth0 at startup, same as aesd-lidar.service: wait for the interface.
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# Without ROS_DISTRO set, the bridge assumes "iron" and warns it may
+# misparse ros_discovery_info; this image runs lyrical.
+Environment=ROS_DISTRO=lyrical
+ExecStart=/usr/bin/zenoh-bridge-ros2dds
+# Restart if the PC-side bridge isn't up yet or the link drops.
+Restart=always
+RestartSec=2
+KillSignal=SIGINT
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

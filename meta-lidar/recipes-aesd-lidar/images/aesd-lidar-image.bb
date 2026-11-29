@@ -31,4 +31,5 @@ CORE_IMAGE_EXTRA_INSTALL += " \
     demo-nodes-cpp \
     kernel-module-cp210x \
     aesd-lidar \
+    zenoh-bridge-ros2dds \
 "
