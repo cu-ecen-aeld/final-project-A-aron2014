@@ -32,4 +32,5 @@ CORE_IMAGE_EXTRA_INSTALL += " \
     kernel-module-cp210x \
     aesd-lidar \
     zenoh-bridge-ros2dds \
+    kernel-module-aesdlidar \
 "

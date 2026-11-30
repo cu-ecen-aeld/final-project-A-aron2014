@@ -32,7 +32,7 @@ public:
   {
     port_ = declare_parameter<std::string>("port", "/dev/ttyUSB0");
     frame_id_ = declare_parameter<std::string>("frame_id", "laser");
-    const auto topic = declare_parameter<std::string>("topic", "scan");
+    const auto topic = declare_parameter<std::string>("topic", "/scan");
     beams_ = declare_parameter<int>("beams", 500);
     range_min_ = declare_parameter<double>("range_min", 0.03);
     range_max_ = declare_parameter<double>("range_max", 12.0);

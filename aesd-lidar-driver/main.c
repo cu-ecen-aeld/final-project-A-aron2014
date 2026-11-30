@@ -20,14 +20,18 @@
 #include <linux/slab.h> //for kmalloc and krealloc and kfree
 #include <linux/uaccess.h> //for copy_to_user and copy_from_user
 #include <linux/string.h> //memchr access
+#include <linux/wait.h> //for wait_event_interruptible/wake_up_interruptible
+#include <linux/ktime.h> //for ktime_get_ns
+#include <linux/poll.h> //for poll_wait
 
 #include "aesdchar.h"
 #include "lidar_ioctl.h"
 #include "aesd-circular-buffer.h"
+
 int aesd_major =   0; // use dynamic major
 int aesd_minor =   0;
 
-MODULE_AUTHOR("Aaron Pineda"); /** TODO: fill in your name **/
+MODULE_AUTHOR("Aaron Pineda"); 
 MODULE_LICENSE("Dual BSD/GPL");
 
 struct aesd_dev aesd_device;
@@ -41,31 +45,51 @@ static char *lidar_devnode(const struct device *dev, umode_t *mode)
     return NULL;
 }
 
-//Helper function to keep track of the number of entries in teh circular buffer. 
-static uint8_t aesd_entry_count(struct aesd_circular_buffer *buffer){
-    if(buffer->full)
-        return AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
-    return(buffer->in_offs+AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED-buffer->out_offs)%AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED;
-}
+//Converts an assembled ld_scan_t into the struct lidar_scan ABI the ioctl interface exposes.
+static void aesd_scan_to_lidar_scan(const ld_scan_t *in, struct lidar_scan *out)
+{
+    size_t i, n = in->count;
+    if (n > LIDAR_MAX_POINTS)
+        n = LIDAR_MAX_POINTS;
 
-//Helper function to calculate the total size of the data in the circular buffer.
-static loff_t aesd_total_size(struct aesd_circular_buffer *buffer){
-    loff_t total=0;
-    uint8_t i,n = aesd_entry_count(buffer);
-    for (i=0;i<n;i++){
-        total+=buffer->entry[(buffer->out_offs+i)%AESDCHAR_MAX_WRITE_OPERATIONS_SUPPORTED].size;
+    memset(out, 0, sizeof(*out));
+    out->timestamp_ns = ktime_get_ns();
+    out->count   = (uint32_t)n;
+    out->dropped = in->dropped;
+    out->speed_dps = in->speed_dps;
+
+    for (i = 0; i < n; i++) {
+        out->pts[i].angle_cdeg  = in->pts[i].angle_cdeg;
+        out->pts[i].distance_mm = in->pts[i].distance_mm;
+        out->pts[i].intensity   = in->pts[i].intensity;
     }
-    return total;
 }
 
-static loff_t aesd_llseek(struct file *filp, loff_t offset, int where){
-    struct aesd_dev *dev = filp->private_data;
-    loff_t ret;
-    if (mutex_lock_interruptible(&dev->lock))
-        return -ERESTARTSYS;
-    ret=fixed_size_llseek(filp, offset, where, aesd_total_size(&dev->buffer));
-    mutex_unlock(&dev->lock);
-    return ret;
+//ld_parser_feed's frame callback runs under dev->lock so touching dev->assembler/scan_queue here
+//needs no extra locking of its own.
+static void aesd_frame_cb(const ld_frame_t *frame, void *ctx)
+{
+    struct aesd_dev *dev = ctx;
+
+    if (!ld_scan_add_frame(&dev->assembler, frame, &dev->scan_scratch))
+        return; //scan not finished yet
+
+    if (!dev->scan_scratch.complete)
+        return; //the very first scan straddles an unknown rotation start; discard it
+
+    if (dev->scan_count == LIDAR_SCAN_QUEUE_LEN) {
+        //queue full: drop the oldest so the newest scan always lands
+        dev->scan_tail = (dev->scan_tail + 1) % LIDAR_SCAN_QUEUE_LEN;
+        dev->scan_count--;
+        dev->scans_dropped++;
+    }
+
+    aesd_scan_to_lidar_scan(&dev->scan_scratch, &dev->scan_queue[dev->scan_head]);
+    dev->scan_head = (dev->scan_head + 1) % LIDAR_SCAN_QUEUE_LEN;
+    dev->scan_count++;
+    dev->scans++;
+
+    wake_up_interruptible(&dev->scan_waitq);
 }
 
 static long aesd_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
@@ -76,7 +100,18 @@ static long aesd_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
         return -ENOTTY;
     switch(cmd){
         case LIDAR_IOC_GET_STATS:
-            memset(&sensor_stats,0, sizeof(sensor_stats)); //want to zero out the struct by default
+            {
+                struct aesd_dev *dev = filp->private_data;
+                memset(&sensor_stats,0, sizeof(sensor_stats));
+                if (mutex_lock_interruptible(&dev->lock))
+                    return -ERESTARTSYS;
+                sensor_stats.frames_ok       = dev->parser.stats.frames_ok;
+                sensor_stats.crc_errors      = dev->parser.stats.crc_errors;
+                sensor_stats.bytes_discarded = dev->parser.stats.bytes_discarded;
+                sensor_stats.scans           = dev->scans;
+                sensor_stats.scans_dropped   = dev->scans_dropped;
+                mutex_unlock(&dev->lock);
+            }
             if(copy_to_user((void __user *)arg, &sensor_stats, sizeof(sensor_stats)))
                 return -EFAULT;
             return 0;
@@ -90,6 +125,10 @@ static long aesd_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
                 kfree(dev->partial.buffptr);
                 dev->partial.buffptr=NULL;
                 dev->partial.size=0;
+
+                ld_scan_init(&dev->assembler);
+                dev->scan_head = dev->scan_tail = dev->scan_count = 0;
+
                 mutex_unlock(&dev->lock);
                 return 0;
             }
@@ -110,7 +149,9 @@ static int aesd_open(struct inode *inode, struct file *filp)
     dev = container_of(inode->i_cdev,struct aesd_dev, cdev);
     filp->private_data = dev;
 
-    return 0;
+    //read() now hands back fixed-size struct lidar_scan records from a
+    //queue, not an offset-addressable byte stream
+    return nonseekable_open(inode, filp);
 }
 
 static int aesd_release(struct inode *inode, struct file *filp)
@@ -126,91 +167,103 @@ static int aesd_release(struct inode *inode, struct file *filp)
 static ssize_t aesd_read(struct file *filp, char __user *buf, size_t count,
                 loff_t *f_pos)
 {
-	    ssize_t retval = 0;
-    	PDEBUG("read %zu bytes with offset %lld",count,*f_pos);
-    	/**
-     	* TODO: handle read
-    	*/
-	struct aesd_dev *dev=filp->private_data;
-	struct aesd_buffer_entry *entry;
-	size_t entry_offset = 0;
-	size_t bytes;
-	
-	if(mutex_lock_interruptible(&dev->lock))
-		return -ERESTARTSYS;
-	entry = aesd_circular_buffer_find_entry_offset_for_fpos(&dev->buffer, (size_t)*f_pos, &entry_offset);
+    struct aesd_dev *dev = filp->private_data;
+    ssize_t retval;
 
-	if(!entry)
-		goto out; //return 0 for EOF
-	bytes = entry->size-entry_offset;
-	if(bytes>count)
-		bytes=count;
-	
-	if(copy_to_user(buf, entry->buffptr+entry_offset, bytes)){
-		retval=-EFAULT;
-		goto out;
-	}
+    PDEBUG("read %zu bytes with offset %lld",count,*f_pos);
 
-	*f_pos+=bytes;
-	retval=bytes;
+    //one struct lidar_scan per call, nothing partial: a short caller
+    //buffer is a usage error, not something to split across calls.
+    if (count < sizeof(struct lidar_scan))
+        return -EINVAL;
 
-out:
-	mutex_unlock(&dev->lock);
-   	return retval;
+    if (mutex_lock_interruptible(&dev->lock))
+        return -ERESTARTSYS;
+
+    while (dev->scan_count == 0) {
+        mutex_unlock(&dev->lock);
+        if (filp->f_flags & O_NONBLOCK)
+            return -EAGAIN;
+        PDEBUG("\"%s\" reading: going to sleep\n", current->comm);
+        if (wait_event_interruptible(dev->scan_waitq, dev->scan_count != 0))
+            return -ERESTARTSYS; //signal: let the fs layer handle it
+        if (mutex_lock_interruptible(&dev->lock))
+            return -ERESTARTSYS;
+    }
+
+    if (copy_to_user(buf, &dev->scan_queue[dev->scan_tail], sizeof(struct lidar_scan))) {
+        mutex_unlock(&dev->lock);
+        return -EFAULT;
+    }
+    dev->scan_tail = (dev->scan_tail + 1) % LIDAR_SCAN_QUEUE_LEN;
+    dev->scan_count--;
+    retval = sizeof(struct lidar_scan);
+
+    mutex_unlock(&dev->lock);
+    return retval;
 }
 
 static ssize_t aesd_write(struct file *filp, const char __user *buf, size_t count,
                 loff_t *f_pos)
 {
-    ssize_t retval = -ENOMEM;
+    ssize_t retval;
+    struct aesd_dev *dev = filp->private_data;
+    uint8_t *kbuf;
+
     PDEBUG("write %zu bytes with offset %lld",count,*f_pos);
-    /**
-     * TODO: handle write
-     */
-    //copy file pointer data
-    struct aesd_dev *dev =filp->private_data;
-    char *newbuf;
 
     if(count==0)
 	    return 0;
-    if(mutex_lock_interruptible(&dev->lock))
-	    return -ERESTARTSYS;
-    //grow the buffer to allow for new bytes in the command
-    newbuf=krealloc(dev->partial.buffptr, dev->partial.size+count, GFP_KERNEL);
-    if(!newbuf)
-	    goto out; //old partial buffer is still valid so no need to discard
-    dev->partial.buffptr=newbuf;//reallocate buffer data
-    if(copy_from_user(newbuf+dev->partial.size, buf, count))
-    {
-	    retval=-EFAULT;
-	    goto out;
-    }
-    dev->partial.size+=count; //increase buffer size to match allocated data
-    
 
-    //if the command is completed then add it to the circular buffer
-    if(memchr(dev->partial.buffptr, '\n', dev->partial.size)){
-	    const char *old=NULL;
-	    if(dev->buffer.full)
-		    old=dev->buffer.entry[dev->buffer.in_offs].buffptr;
-	    aesd_circular_buffer_add_entry(&dev->buffer, &dev->partial);
-	    kfree(old);//free up the overwritten entry
-	    dev->partial.buffptr=NULL;
-	    dev->partial.size=0;
+    //bounce buffer: ld_parser_feed walks this byte-by-byte and updates
+    //dev->parser's own internal state (buf/len/stats) itself.
+    kbuf = kmalloc(count, GFP_KERNEL);
+    if(!kbuf)
+	    return -ENOMEM;
+
+    if(copy_from_user(kbuf, buf, count)){
+	    kfree(kbuf);
+	    return -EFAULT;
     }
+
+    if(mutex_lock_interruptible(&dev->lock)){
+	    kfree(kbuf);
+	    return -ERESTARTSYS;
+    }
+
+    ld_parser_feed(&dev->parser, kbuf, count, aesd_frame_cb, dev);
     retval=count;
-out:
+
     mutex_unlock(&dev->lock);
+    kfree(kbuf);
     return retval;
 }
+
+//Inspiration taken from scull_p_poll() from scullp example code
+static __poll_t aesd_scan_poll(struct file *filp, poll_table *wait){
+    struct aesd_dev *dev = filp->private_data;
+    __poll_t mask = 0;
+    mutex_lock(&dev->lock);
+    poll_wait(filp, &dev->scan_waitq, wait);
+    if(dev->scan_count !=0)
+        mask |= POLLIN | POLLRDNORM; //readable
+    mutex_unlock(&dev->lock);
+    return mask;
+}
+
+
+
 struct file_operations aesd_fops = {
     .owner =    THIS_MODULE,
     .read =     aesd_read,
     .write =    aesd_write,
     .open =     aesd_open,
     .release =  aesd_release,
-    .llseek =   aesd_llseek,
+    //no .llseek: nonseekable_open() in aesd_open clears FMODE_LSEEK, so the
+    //VFS already returns -ESPIPE before this would ever be consulted. Not
+    //using no_llseek here on purpose: it's gone from the Pi's 6.18 headers.
     .unlocked_ioctl = aesd_ioctl,//adding ioctl to the file operations
+    .poll = aesd_scan_poll, //adding poll to the file operations
 };
 
 static int aesd_setup_cdev(struct aesd_dev *dev)
@@ -246,6 +299,9 @@ static int aesd_init_module(void)
      * TODO: initialize the AESD specific portion of the device
      */
     aesd_circular_buffer_init(&aesd_device.buffer);
+    ld_parser_init(&aesd_device.parser);
+    ld_scan_init(&aesd_device.assembler);
+    init_waitqueue_head(&aesd_device.scan_waitq);
     mutex_init(&aesd_device.lock);
     result=aesd_setup_cdev(&aesd_device);
     if( result ) {
