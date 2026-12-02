@@ -20,6 +20,9 @@ SRCREV = "58b3251c080e064a3b8593e5271cb974cf2e0627"
 # The ROS package is a subdirectory of the final-project repo.
 S = "${UNPACKDIR}/${BP}/aesd-lidar-module"
 
+#Ros node reaches out for lidar_ioctl and that was causing errors.
+INSANE_SKIP:${PN}-dbg += "buildpaths"
+
 ROS_BUILD_DEPENDS = "rclcpp sensor-msgs"
 ROS_BUILDTOOL_DEPENDS = "ament-cmake-native"
 ROS_EXEC_DEPENDS = "rclcpp sensor-msgs launch launch-ros"

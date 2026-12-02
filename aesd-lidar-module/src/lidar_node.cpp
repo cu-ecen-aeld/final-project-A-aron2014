@@ -59,11 +59,22 @@ public:
       topic, rclcpp::SensorDataQoS());
 
     if (source_ == "lidar0") {
-      if (!set_ldisc(port_, kNDevelopment)) {
+      // Keep this fd open for the node's whole lifetime
+      tty_fd_ = ::open(port_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
+      bool attached = false;
+      if (tty_fd_ >= 0) {
+        int ldisc = kNDevelopment;
+        attached = ::ioctl(tty_fd_, kTiocSetD, &ldisc) == 0;
+      }
+      if (!attached) {
         const int saved_errno = errno;
         RCLCPP_WARN(
           get_logger(), "failed to attach line discipline to %s (%s), falling back to ttyUSB0 parsing",
           port_.c_str(), std::strerror(saved_errno));
+        if (tty_fd_ >= 0) {
+          ::close(tty_fd_);
+          tty_fd_ = -1;
+        }
         source_ = "ttyUSB0";
       } else {
         lidar_fd_ = ::open("/dev/lidar0", O_RDONLY);
@@ -72,7 +83,10 @@ public:
           RCLCPP_WARN(
             get_logger(), "failed to open /dev/lidar0 (%s), falling back to ttyUSB0 parsing",
             std::strerror(saved_errno));
-          set_ldisc(port_, kNTty); // undo the attach above before falling back
+          int n = kNTty;
+          ::ioctl(tty_fd_, kTiocSetD, &n); // undo the attach above before falling back
+          ::close(tty_fd_);
+          tty_fd_ = -1;
           source_ = "ttyUSB0";
         } else {
           RCLCPP_INFO(
@@ -112,27 +126,17 @@ public:
       if (lidar_fd_ >= 0) {
         ::close(lidar_fd_);
       }
-
-      set_ldisc(port_, kNTty);
+      if (tty_fd_ >= 0) {
+        int n = kNTty;
+        ::ioctl(tty_fd_, kTiocSetD, &n);
+        ::close(tty_fd_);
+      }
     } else {
       serial_reader_close(reader_);
     }
   }
 
 private:
-
-  static bool set_ldisc(const std::string & tty_path, int ldisc)
-  {
-    const int fd = ::open(tty_path.c_str(), O_RDWR | O_NOCTTY);
-    if (fd < 0) {
-      return false;
-    }
-    int n = ldisc;
-    const bool ok = ::ioctl(fd, kTiocSetD, &n) == 0;
-    ::close(fd);
-    return ok;
-  }
-
   void run()
   {
     if (source_ == "lidar0") {
@@ -317,6 +321,7 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr publisher_;
   struct serial_reader * reader_{nullptr};
   int lidar_fd_{-1};
+  int tty_fd_{-1}; // held open for source_=="lidar0"'s whole lifetime, see constructor
   ld_parser_t parser_ {};
   ld_scan_assembler_t assembler_ {};
   ld_scan_t completed_ {};

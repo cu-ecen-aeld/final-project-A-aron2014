@@ -10,7 +10,7 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-2.0-only;md5=801f80980d171d
 SRC_URI = "git://github.com/cu-ecen-aeld/final-project-A-aron2014.git;protocol=https;branch=main"
 PV = "0.1.0+git"
 
-SRCREV = "58b3251c080e064a3b8593e5271cb974cf2e0627"
+SRCREV = "b810f444394922ab2f94404526dd2b1c7265ba75"
 
 # Point straight at the driver's own subdirectory, the same way
 
