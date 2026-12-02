@@ -9,11 +9,8 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-2.0-only;md5=801f80980d171d
 
 SRC_URI = "git://github.com/cu-ecen-aeld/final-project-A-aron2014.git;protocol=https;branch=main"
 PV = "0.1.0+git"
-# Verified buildable as of this commit (the one that added aesd-lidar-driver/),
-# but it predates the 1b.2/1c/1d write()/read()/poll() work done this session.
-# Commit + push that work, then bump this to the new commit before building
-# the image -- this recipe builds whatever SRCREV points at, not your working tree.
-SRCREV = "e2e42719022d1a51f15eb6532c95ea25b7dd6848"
+# 971b8fe: the write()/read()/poll()/scan-assembler work (1b.2-1d), now pushed.
+SRCREV = "971b8fed95f528b547c7fd589daba16d88b30520"
 
 # Point straight at the driver's own subdirectory, the same way
 # aesd-lidar_git.bb does for aesd-lidar-module -- not the repo root scull_git.bb

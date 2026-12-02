@@ -23,6 +23,7 @@
 #include <linux/wait.h> //for wait_event_interruptible/wake_up_interruptible
 #include <linux/ktime.h> //for ktime_get_ns
 #include <linux/poll.h> //for poll_wait
+#include <linux/tty.h> //for tty_ldisc_ops, N_DEVELOPMENT
 
 #include "aesdchar.h"
 #include "lidar_ioctl.h"
@@ -251,19 +252,54 @@ static __poll_t aesd_scan_poll(struct file *filp, poll_table *wait){
     return mask;
 }
 
-
-
 struct file_operations aesd_fops = {
     .owner =    THIS_MODULE,
     .read =     aesd_read,
     .write =    aesd_write,
     .open =     aesd_open,
     .release =  aesd_release,
-    //no .llseek: nonseekable_open() in aesd_open clears FMODE_LSEEK, so the
-    //VFS already returns -ESPIPE before this would ever be consulted. Not
-    //using no_llseek here on purpose: it's gone from the Pi's 6.18 headers.
+
     .unlocked_ioctl = aesd_ioctl,//adding ioctl to the file operations
     .poll = aesd_scan_poll, //adding poll to the file operations
+};
+
+//Here Kernel owns the UART directly, replacing the `cat ttyUSB0 > lidar0` feeder. 
+//Only one tty is ever expected attached at a time, so reusing the
+//single global aesd_device (same as the chardev)
+static int aesd_ldisc_open(struct tty_struct *tty)
+{
+    tty->disc_data = &aesd_device;
+    tty->receive_room = 65536;
+    return 0;
+}
+
+static void aesd_ldisc_close(struct tty_struct *tty)
+{
+    tty->disc_data = NULL;
+}
+
+//Called directly from the tty layer as bytes arrive off the UART
+//Replaces aesd_write() as the real feeder. Otherwise Similar
+static void aesd_ldisc_receive_buf(struct tty_struct *tty, const u8 *cp,
+                const u8 *fp, size_t count)
+{
+    struct aesd_dev *dev = tty->disc_data;
+
+    if (!dev)
+        return;
+
+    mutex_lock(&dev->lock);
+    ld_parser_feed(&dev->parser, cp, count, aesd_frame_cb, dev);
+    mutex_unlock(&dev->lock);
+}
+
+static struct tty_ldisc_ops aesd_ldisc_ops = {
+    .owner       = THIS_MODULE,
+    .num         = N_DEVELOPMENT,
+    .name        = "aesdlidar",
+    .open        = aesd_ldisc_open,
+    .close       = aesd_ldisc_close,
+    .receive_buf = aesd_ldisc_receive_buf,
 };
 
 static int aesd_setup_cdev(struct aesd_dev *dev)
@@ -320,8 +356,16 @@ static int aesd_init_module(void)
         result=PTR_ERR(lidar_dev);
         goto fail_class;
     }
+
+    result = tty_register_ldisc(&aesd_ldisc_ops);
+    if (result) {
+        printk(KERN_ERR "Error %d registering aesdlidar line discipline", result);
+        goto fail_device;
+    }
     return 0;
 
+fail_device:
+    device_destroy(lidar_class, dev);
 fail_class:
     class_destroy(lidar_class);
 fail_cdev:
@@ -341,6 +385,8 @@ static void aesd_cleanup_module(void)
      */
     struct aesd_buffer_entry *entry;
 
+    tty_unregister_ldisc(&aesd_ldisc_ops);
+
     device_destroy(lidar_class, devno);
     class_destroy(lidar_class);
     cdev_del(&aesd_device.cdev);
@@ -355,8 +401,6 @@ static void aesd_cleanup_module(void)
 
     unregister_chrdev_region(devno, 1);
 }
-
-
 
 module_init(aesd_init_module);
 module_exit(aesd_cleanup_module);
