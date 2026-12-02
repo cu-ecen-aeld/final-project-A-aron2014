@@ -1,7 +1,7 @@
 lidar_node:
   ros__parameters:
     port: /dev/ttyUSB0   # lidar USB (CP2102); /dev/ttyAMA0 for a GPIO UART
-    source: lidar0
+    #source: lidar0 #removing again because it fails to attach to the line discipline.  It is not needed for the lidar to work.
     frame_id: laser
     topic: scan
     beams: 500           # LaserScan resolution: 360 / 500 = 0.72 degrees per beam
