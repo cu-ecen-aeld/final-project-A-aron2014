@@ -31,6 +31,17 @@ constexpr double kTwoPi = 2.0 * M_PI;
 constexpr int kTiocSetD = 0x5423;
 constexpr int kNTty = 0;
 constexpr int kNDevelopment = 29;
+
+//retry if we get an EINTR
+int set_ldisc_ioctl(int fd, int ldisc)
+{
+  int n = ldisc;
+  int ret;
+  do {
+    ret = ::ioctl(fd, kTiocSetD, &n);
+  } while (ret != 0 && errno == EINTR);
+  return ret;
+}
 }
 
 class LidarNode : public rclcpp::Node
@@ -63,8 +74,7 @@ public:
       tty_fd_ = ::open(port_.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
       bool attached = false;
       if (tty_fd_ >= 0) {
-        int ldisc = kNDevelopment;
-        attached = ::ioctl(tty_fd_, kTiocSetD, &ldisc) == 0;
+        attached = set_ldisc_ioctl(tty_fd_, kNDevelopment) == 0;
       }
       if (!attached) {
         const int saved_errno = errno;
@@ -83,8 +93,7 @@ public:
           RCLCPP_WARN(
             get_logger(), "failed to open /dev/lidar0 (%s), falling back to ttyUSB0 parsing",
             std::strerror(saved_errno));
-          int n = kNTty;
-          ::ioctl(tty_fd_, kTiocSetD, &n); // undo the attach above before falling back
+          set_ldisc_ioctl(tty_fd_, kNTty); // undo the attach above before falling back
           ::close(tty_fd_);
           tty_fd_ = -1;
           source_ = "ttyUSB0";
@@ -127,8 +136,7 @@ public:
         ::close(lidar_fd_);
       }
       if (tty_fd_ >= 0) {
-        int n = kNTty;
-        ::ioctl(tty_fd_, kTiocSetD, &n);
+        set_ldisc_ioctl(tty_fd_, kNTty);
         ::close(tty_fd_);
       }
     } else {
