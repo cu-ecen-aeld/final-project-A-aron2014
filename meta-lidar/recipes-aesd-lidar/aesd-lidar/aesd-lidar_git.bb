@@ -14,11 +14,8 @@ ROS_BPN = "aesd_lidar_node"
 
 SRC_URI = "git://github.com/cu-ecen-aeld/final-project-A-aron2014.git;protocol=https;branch=main"
 PV = "0.1.0+git"
-# Update to the final-project commit to build. It must include
-# aesd-lidar-module/tools/ (CMakeLists.txt builds tools/lidar_dump.c).
-# Kept in step with aesdlidar_git.bb's SRCREV -- both recipes fetch this same
-# repo, bump together.
-SRCREV = "fe051d3cc4e11fb2d0b1167010b72fa712c19b99"
+
+SRCREV = "58b3251c080e064a3b8593e5271cb974cf2e0627"
 
 # The ROS package is a subdirectory of the final-project repo.
 S = "${UNPACKDIR}/${BP}/aesd-lidar-module"

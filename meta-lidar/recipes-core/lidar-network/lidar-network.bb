@@ -4,10 +4,7 @@ sorts before systemd's default 80-wired.network (DHCP), so this file wins for et
 LICENSE = "MIT"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/MIT;md5=0835ade698e0bcf8506ecda2f7b4f302"
 
-# Edit these here (an image recipe cannot override another recipe's
-# variables; a global conf file such as local.conf or a fragment can).
-# Address is CIDR (address/prefix). Leave GATEWAY or DNS empty to omit them,
-# for example on a direct cable to the laptop.
+
 LIDAR_ETH0_ADDRESS ?= "10.10.30.40/24"
 LIDAR_ETH0_GATEWAY ?= ""
 LIDAR_ETH0_DNS ?= ""

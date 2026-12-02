@@ -28,6 +28,9 @@
 namespace
 {
 constexpr double kTwoPi = 2.0 * M_PI;
+constexpr int kTiocSetD = 0x5423;
+constexpr int kNTty = 0;
+constexpr int kNDevelopment = 29;
 }
 
 class LidarNode : public rclcpp::Node
@@ -43,7 +46,7 @@ public:
     range_min_ = declare_parameter<double>("range_min", 0.03);
     range_max_ = declare_parameter<double>("range_max", 12.0);
 
-    source_ = declare_parameter<std::string>("source", "lidar0");
+    source_ = declare_parameter<std::string>("source", "ttyUSB0");
 
     if (beams_ < 1) {
       throw std::invalid_argument("parameter 'beams' must be at least 1");
@@ -56,15 +59,30 @@ public:
       topic, rclcpp::SensorDataQoS());
 
     if (source_ == "lidar0") {
-      lidar_fd_ = ::open("/dev/lidar0", O_RDONLY);
-      if (lidar_fd_ < 0) {
-        throw std::runtime_error(
-                std::string("cannot open /dev/lidar0: ") + std::strerror(errno));
+      if (!set_ldisc(port_, kNDevelopment)) {
+        const int saved_errno = errno;
+        RCLCPP_WARN(
+          get_logger(), "failed to attach line discipline to %s (%s), falling back to ttyUSB0 parsing",
+          port_.c_str(), std::strerror(saved_errno));
+        source_ = "ttyUSB0";
+      } else {
+        lidar_fd_ = ::open("/dev/lidar0", O_RDONLY);
+        if (lidar_fd_ < 0) {
+          const int saved_errno = errno;
+          RCLCPP_WARN(
+            get_logger(), "failed to open /dev/lidar0 (%s), falling back to ttyUSB0 parsing",
+            std::strerror(saved_errno));
+          set_ldisc(port_, kNTty); // undo the attach above before falling back
+          source_ = "ttyUSB0";
+        } else {
+          RCLCPP_INFO(
+            get_logger(), "reading /dev/lidar0 (kernel-parsed), publishing %s (frame %s)",
+            publisher_->get_topic_name(), frame_id_.c_str());
+        }
       }
-      RCLCPP_INFO(
-        get_logger(), "reading /dev/lidar0 (kernel-parsed), publishing %s (frame %s)",
-        publisher_->get_topic_name(), frame_id_.c_str());
-    } else {
+    }
+
+    if (source_ != "lidar0") {
       ld_parser_init(&parser_);
       ld_scan_init(&assembler_);
 
@@ -94,12 +112,27 @@ public:
       if (lidar_fd_ >= 0) {
         ::close(lidar_fd_);
       }
+
+      set_ldisc(port_, kNTty);
     } else {
       serial_reader_close(reader_);
     }
   }
 
 private:
+
+  static bool set_ldisc(const std::string & tty_path, int ldisc)
+  {
+    const int fd = ::open(tty_path.c_str(), O_RDWR | O_NOCTTY);
+    if (fd < 0) {
+      return false;
+    }
+    int n = ldisc;
+    const bool ok = ::ioctl(fd, kTiocSetD, &n) == 0;
+    ::close(fd);
+    return ok;
+  }
+
   void run()
   {
     if (source_ == "lidar0") {
