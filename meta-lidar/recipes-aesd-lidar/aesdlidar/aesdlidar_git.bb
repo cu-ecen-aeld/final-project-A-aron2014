@@ -9,24 +9,17 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-2.0-only;md5=801f80980d171d
 
 SRC_URI = "git://github.com/cu-ecen-aeld/final-project-A-aron2014.git;protocol=https;branch=main"
 PV = "0.1.0+git"
-# 971b8fe: the write()/read()/poll()/scan-assembler work (1b.2-1d), now pushed.
-SRCREV = "971b8fed95f528b547c7fd589daba16d88b30520"
+
+SRCREV = "fe051d3cc4e11fb2d0b1167010b72fa712c19b99"
 
 # Point straight at the driver's own subdirectory, the same way
-# aesd-lidar_git.bb does for aesd-lidar-module -- not the repo root scull_git.bb
-# leaves S at, which has no Makefile of its own at that level.
+
 S = "${UNPACKDIR}/${BP}/aesd-lidar-driver"
 
 inherit module
 
-# The Makefile's own KERNELDIR default (uname -r) means the build host's
-# kernel, not the target's; override it so do_compile's recursive
-# "$(MAKE) -C $(KERNELDIR) M=$(PWD) modules" lands in the staged target kernel.
 EXTRA_OEMAKE += "KERNELDIR=${STAGING_KERNEL_DIR}"
 
-# do_install's "make modules_install" has no matching target in this
-# Makefile (it only defines modules/clean) -- go straight at the kernel's
-# own generic modules_install rule instead, same fix scull_git.bb applies.
 EXTRA_OEMAKE:append:task-install = " -C ${STAGING_KERNEL_DIR} M=${S}"
 
 KERNEL_MODULE_AUTOLOAD += "aesdlidar"

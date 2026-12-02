@@ -29,6 +29,10 @@ target_include_directories(aesd_lidar PUBLIC
 target_link_libraries(aesd_lidar PUBLIC Threads::Threads)
 
 add_executable(lidar_node src/lidar_node.cpp)
+target_include_directories(lidar_node PRIVATE
+  # lidar_ioctl.h: the ABI shared with the kernel module, a sibling dir.
+  ${CMAKE_CURRENT_SOURCE_DIR}/../aesd-lidar-driver
+)
 target_link_libraries(lidar_node PRIVATE
   aesd_lidar
   rclcpp::rclcpp

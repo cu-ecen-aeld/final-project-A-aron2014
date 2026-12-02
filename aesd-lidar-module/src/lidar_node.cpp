@@ -13,11 +13,17 @@
 #include <string>
 #include <thread>
 
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/laser_scan.hpp"
 
 #include "ld_lidar.h"
 #include "serial_reader.h"
+#include "lidar_ioctl.h" // ABI shared with the kernel module's /dev/lidar0
 
 namespace
 {
@@ -37,26 +43,42 @@ public:
     range_min_ = declare_parameter<double>("range_min", 0.03);
     range_max_ = declare_parameter<double>("range_max", 12.0);
 
+    source_ = declare_parameter<std::string>("source", "lidar0");
+
     if (beams_ < 1) {
       throw std::invalid_argument("parameter 'beams' must be at least 1");
+    }
+    if (source_ != "ttyUSB0" && source_ != "lidar0") {
+      throw std::invalid_argument("parameter 'source' must be 'ttyUSB0' or 'lidar0'");
     }
 
     publisher_ = create_publisher<sensor_msgs::msg::LaserScan>(
       topic, rclcpp::SensorDataQoS());
 
-    ld_parser_init(&parser_);
-    ld_scan_init(&assembler_);
+    if (source_ == "lidar0") {
+      lidar_fd_ = ::open("/dev/lidar0", O_RDONLY);
+      if (lidar_fd_ < 0) {
+        throw std::runtime_error(
+                std::string("cannot open /dev/lidar0: ") + std::strerror(errno));
+      }
+      RCLCPP_INFO(
+        get_logger(), "reading /dev/lidar0 (kernel-parsed), publishing %s (frame %s)",
+        publisher_->get_topic_name(), frame_id_.c_str());
+    } else {
+      ld_parser_init(&parser_);
+      ld_scan_init(&assembler_);
 
-    reader_ = serial_reader_open(port_.c_str());
-    if (reader_ == nullptr) {
-      throw std::runtime_error(
-              "cannot open " + port_ + ": " + std::strerror(errno));
+      reader_ = serial_reader_open(port_.c_str());
+      if (reader_ == nullptr) {
+        throw std::runtime_error(
+                "cannot open " + port_ + ": " + std::strerror(errno));
+      }
+
+      RCLCPP_INFO(
+        get_logger(), "reading %s at %d baud, publishing %s (frame %s)",
+        port_.c_str(), LD_DEFAULT_BAUD, publisher_->get_topic_name(),
+        frame_id_.c_str());
     }
-
-    RCLCPP_INFO(
-      get_logger(), "reading %s at %d baud, publishing %s (frame %s)",
-      port_.c_str(), LD_DEFAULT_BAUD, publisher_->get_topic_name(),
-      frame_id_.c_str());
 
     running_ = true;
     worker_ = std::thread(&LidarNode::run, this);
@@ -68,11 +90,26 @@ public:
     if (worker_.joinable()) {
       worker_.join();
     }
-    serial_reader_close(reader_);
+    if (source_ == "lidar0") {
+      if (lidar_fd_ >= 0) {
+        ::close(lidar_fd_);
+      }
+    } else {
+      serial_reader_close(reader_);
+    }
   }
 
 private:
   void run()
+  {
+    if (source_ == "lidar0") {
+      run_lidar0();
+    } else {
+      run_ttyusb();
+    }
+  }
+
+  void run_ttyusb()
   {
     uint8_t buf[512];
 
@@ -86,6 +123,36 @@ private:
       if (n > 0) {
         ld_parser_feed(&parser_, buf, static_cast<size_t>(n), &LidarNode::frame_trampoline, this);
       }
+    }
+  }
+
+  void run_lidar0()
+  {
+    struct lidar_scan scan;
+
+    while (running_ && rclcpp::ok()) {
+      struct pollfd pfd = {lidar_fd_, POLLIN, 0};
+      const int pr = ::poll(&pfd, 1, 100); // 100ms, same cadence as run_ttyusb's timeout
+      if (pr < 0) {
+        RCLCPP_FATAL(get_logger(), "poll on /dev/lidar0 failed, shutting down");
+        rclcpp::shutdown();
+        return;
+      }
+      if (pr == 0 || !(pfd.revents & POLLIN)) {
+        continue; // nothing ready yet, check running_/rclcpp::ok() and retry
+      }
+      const ssize_t n = ::read(lidar_fd_, &scan, sizeof(scan));
+      if (n < 0) {
+        RCLCPP_FATAL(get_logger(), "read from /dev/lidar0 failed, shutting down");
+        rclcpp::shutdown();
+        return;
+      }
+      if (n != static_cast<ssize_t>(sizeof(scan))) {
+        continue; // short read: shouldn't happen, device always returns one full scan
+      }
+      scans_++;
+      dropped_points_ += scan.dropped;
+      publish_kernel_scan(scan);
     }
   }
 
@@ -143,6 +210,44 @@ private:
     log_stats();
   }
 
+  // Mirrors publish_scan() but reads from kernel module lidar0
+  void publish_kernel_scan(const struct lidar_scan & scan)
+  {
+    const auto beams = static_cast<size_t>(beams_);
+    const double increment = kTwoPi / static_cast<double>(beams);
+    const double scan_time = scan.speed_dps > 0 ? 360.0 / scan.speed_dps : 0.1;
+
+    sensor_msgs::msg::LaserScan msg;
+    msg.header.stamp = now() - rclcpp::Duration::from_seconds(scan_time);
+    msg.header.frame_id = frame_id_;
+    msg.angle_min = 0.0f;
+    msg.angle_max = static_cast<float>(kTwoPi - increment);
+    msg.angle_increment = static_cast<float>(increment);
+    msg.scan_time = static_cast<float>(scan_time);
+    msg.time_increment = 0.0f;
+    msg.range_min = static_cast<float>(range_min_);
+    msg.range_max = static_cast<float>(range_max_);
+    msg.ranges.assign(beams, std::numeric_limits<float>::quiet_NaN());
+    msg.intensities.assign(beams, 0.0f);
+    for (uint32_t i = 0; i < scan.count; i++) {
+      const struct lidar_point & pt = scan.pts[i];
+      if (pt.distance_mm == 0) {
+        continue;
+      }
+      const double lidar_angle = pt.angle_cdeg * (M_PI / 18000.0);
+      const double ros_angle = std::fmod(kTwoPi - lidar_angle, kTwoPi);
+      const size_t index = static_cast<size_t>(std::lround(ros_angle / increment)) % beams;
+      const float range = pt.distance_mm * 0.001f;
+      if (std::isnan(msg.ranges[index]) || range < msg.ranges[index]) {
+        msg.ranges[index] = range;
+        msg.intensities[index] = static_cast<float>(pt.intensity);
+      }
+    }
+
+    publisher_->publish(msg);
+    log_kernel_stats();
+  }
+
   void log_stats()
   {
     struct serial_reader_stats serial {};
@@ -156,14 +261,29 @@ private:
       static_cast<unsigned long long>(serial.overrun_bytes));
   }
 
+  void log_kernel_stats()
+  {
+    struct lidar_stats stats {};
+    if (::ioctl(lidar_fd_, LIDAR_IOC_GET_STATS, &stats) < 0) {
+      return;
+    }
+    RCLCPP_INFO_THROTTLE(
+      get_logger(), *get_clock(), 60000,
+      "scans=%u frames=%u crc_errors=%u bytes_discarded=%u dropped_points=%u scans_dropped=%u",
+      scans_, stats.frames_ok, stats.crc_errors,
+      stats.bytes_discarded, dropped_points_, stats.scans_dropped);
+  }
+
   std::string port_;
   std::string frame_id_;
+  std::string source_;
   int64_t beams_{500};
   double range_min_{0.03};
   double range_max_{12.0};
 
   rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr publisher_;
   struct serial_reader * reader_{nullptr};
+  int lidar_fd_{-1};
   ld_parser_t parser_ {};
   ld_scan_assembler_t assembler_ {};
   ld_scan_t completed_ {};
